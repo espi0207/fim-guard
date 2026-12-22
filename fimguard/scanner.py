@@ -11,7 +11,7 @@ import struct
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .content import MAX_INSPECT, markers, should_inspect
+from .content import MAX_INSPECT, TOO_BIG, markers, should_inspect
 
 CHUNK = 1024 * 1024
 ROOT = "."  # nombre con el que se guarda la propia carpeta vigilada
@@ -127,17 +127,28 @@ def _hash_file(path: Path, expected: os.stat_result, inspect: bool = False) -> t
         if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (expected.st_dev, expected.st_ino):
             raise OSError(errno.EAGAIN, "el archivo ha cambiado mientras se leía")
         digest = hashlib.sha256()
-        kept: list[bytes] | None = [] if inspect and st.st_size <= MAX_INSPECT else None
+        head, tail = bytearray(), bytearray()  # lo primero y lo último: ver MAX_INSPECT
         while chunk := fh.read(CHUNK):
             digest.update(chunk)
-            if kept is not None:
-                kept.append(chunk)
+            if inspect:
+                room = MAX_INSPECT - len(head)
+                head += chunk[:room]
+                tail += chunk[room:]
+                del tail[:-MAX_INSPECT]
         # Si ha cambiado mientras se leía, la huella no es de ningún estado real del archivo
         # (media versión vieja, media nueva): mejor decir que no se pudo leer que guardarla.
         after = os.fstat(fh.fileno())
         if (after.st_size, after.st_mtime_ns, after.st_mode) != (st.st_size, st.st_mtime_ns, st.st_mode):
             raise OSError(errno.EAGAIN, "el archivo ha cambiado mientras se leía")
-    return digest.hexdigest(), st.st_size, markers(b"".join(kept), path.name) if kept is not None else ()
+    if not inspect:
+        return digest.hexdigest(), st.st_size, ()
+    if st.st_size <= 2 * MAX_INSPECT:  # entre los dos trozos está entero
+        found = set(markers(bytes(head + tail), path.name))
+    else:
+        found = set(markers(bytes(head), path.name)) | set(markers(bytes(tail), path.name))
+    if st.st_size > MAX_INSPECT:
+        found.add(TOO_BIG)
+    return digest.hexdigest(), st.st_size, tuple(sorted(found))
 
 
 def _record(path: Path) -> FileRecord | None:
