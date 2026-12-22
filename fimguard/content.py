@@ -22,10 +22,18 @@ WEB_SCRIPTS = {
 }  # fmt: skip
 # Archivos de configuración que cambian lo que ejecuta el servidor.
 SERVER_CONFIG = {".htaccess", ".user.ini", "php.ini"}
-MAX_INSPECT = 2 * 1024 * 1024  # los scripts de verdad son mucho más pequeños
+# Los scripts de verdad son mucho más pequeños. De uno mayor se miran los primeros y los últimos 2 MB
+# y se dice que es raro: si no se mirara, bastaría con rellenarlo de espacios para esconder lo que lleva.
+MAX_INSPECT = 2 * 1024 * 1024
+TOO_BIG = "muy-grande"
 
 _SHELL_FUNCS = r"(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec)"
 _REQUEST = r"\$_(?:get|post|request|cookie|server|files)"
+# La webshell en dos pasos: $c = $_GET['c']; system($c);
+_FROM_REQUEST = re.compile(r"\$(\w{1,60})\s*=(?!=)([^;=]{0,80}\$_(?:get|post|request|cookie)\b[^;]{0,80})")
+_SHELL_CALL = re.compile(r"(?<![\w>:$])" + _SHELL_FUNCS + r"\s*\(([^;]{0,200})")  # ni $db->exec ni curl_exec
+_CLEANED = re.compile(r"escapeshell(?:arg|cmd)|intval|\(\s*int(?:eger)?\s*\)|in_array|ctype_")
+_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 # marca → (expresión regular sobre el texto en minúsculas, explicación)
 MARKERS: dict[str, tuple[re.Pattern, str]] = {
@@ -106,6 +114,17 @@ WEBSHELL = {"eval-ofuscado", "ejecuta-peticion", "funcion-variable", "preg-e", "
             "asp-eval"}  # fmt: skip
 
 
+def _runs_request_variable(text: str) -> bool:
+    """¿Pasa a una función que ejecuta una variable que viene de la petición, sin limpiarla antes?"""
+    tainted = {m[1] for m in _FROM_REQUEST.finditer(text) if not _CLEANED.search(m[2])}
+    if not tainted:
+        return False
+    return any(
+        not _CLEANED.search(call[1]) and tainted & set(re.findall(r"\$(\w+)", call[1]))
+        for call in _SHELL_CALL.finditer(text)
+    )
+
+
 def should_inspect(name: str) -> bool:
     name = PurePosixPath(name).name
     return name.lower() in SERVER_CONFIG or bool(WEB_SCRIPTS & {s.lower() for s in PurePosixPath(name).suffixes})
@@ -115,11 +134,24 @@ def markers(data: bytes, name: str = "") -> tuple[str, ...]:
     """Las marcas de un script (las de webshell) o de un .htaccess / .user.ini (las de configuración)."""
     text = data.decode("latin-1").lower()
     config = PurePosixPath(name).name.lower() in SERVER_CONFIG
-    wanted = {"config-ejecuta"} if config else WEBSHELL
-    return tuple(sorted(m for m in wanted if MARKERS[m][0].search(text)))
+    if config:
+        return ("config-ejecuta",) if MARKERS["config-ejecuta"][0].search(text) else ()
+    # system/**/($_GET[0]) es una llamada normal para PHP. Se mira también el texto sin quitar nada,
+    # porque un "/*" dentro de unas comillas no es un comentario y serviría para esconder lo de detrás.
+    versions = [text]
+    if "/*" in text:
+        versions.append(_COMMENT.sub("", text))
+    found = {m for m in WEBSHELL for v in versions if MARKERS[m][0].search(v)}
+    if any(_runs_request_variable(v) for v in versions):
+        found.add("ejecuta-variable")
+    return tuple(sorted(found))
 
 
 def describe(marker: str) -> str:
+    if marker == TOO_BIG:
+        return f"script de más de {MAX_INSPECT // 2**20} MB: solo se han mirado el principio y el final"
+    if marker == "ejecuta-variable":
+        return "código típico de webshell: ejecuta una variable que llega en la petición ($c = $_GET[…]; system($c))"
     label = MARKERS[marker][1] if marker in MARKERS else marker
     if marker in WEBSHELL:
         return f"código típico de webshell: {label}"
@@ -136,7 +168,18 @@ SENSITIVE: list[tuple[re.Pattern, str]] = [
      "tarea programada (una forma de quedarse en la máquina)"),
     (re.compile(r"(^|/)systemd/(system|user)/.+\.(service|timer|socket|path)$"), "servicio que arranca solo"),
     (re.compile(r"(^|/)ld\.so\.preload$"), "carga una librería en todos los programas (técnica de rootkits)"),
-    (re.compile(r"(^|/)(\.bashrc|\.bash_profile|\.profile|\.zshrc|bash\.bashrc|profile|rc\.local)$|(^|/)profile\.d/."),
+    (re.compile(r"(^|/)systemd/(system|user)-generators/."), "se ejecuta como root al arrancar"),
+    (re.compile(r"(^|/)udev/rules\.d/."), "puede lanzar un programa al conectar un aparato (udev)"),
+    (re.compile(r"(^|/)ld\.so\.conf$|(^|/)ld\.so\.conf\.d/."), "de dónde se cargan las librerías"),
+    (re.compile(r"(^|/)modules-load\.d/.|(^|/)modprobe\.d/."), "módulos del núcleo que se cargan solos"),
+    (re.compile(r"(^|/)networkmanager/dispatcher\.d/.", re.IGNORECASE), "se ejecuta como root al cambiar de red"),
+    (re.compile(r"(^|/)update-motd\.d/."), "se ejecuta como root cuando alguien entra por SSH"),
+    (re.compile(r"(^|/)apt\.conf\.d/."), "puede ejecutar órdenes cada vez que se usa apt"),
+    (re.compile(r"(^|/)\.ssh/rc$|(^|/)ssh/sshrc$"), "se ejecuta al entrar por SSH"),
+    (re.compile(r"(^|/)autostart/.+\.desktop$"), "programa que arranca al abrir el escritorio"),
+    (re.compile(r"(^|/)\.git/hooks/(?!.*\.sample$)."), "se ejecuta al usar git en esa carpeta"),
+    (re.compile(r"(^|/)(\.bashrc|\.bash_profile|\.bash_login|\.bash_logout|\.bash_aliases|\.profile|\.zshrc|\.zshenv|"
+                r"\.zprofile|bash\.bashrc|profile|rc\.local)$|(^|/)profile\.d/."),
      "se ejecuta al abrir una sesión"),
     (re.compile(r"(^|/)ssh/sshd_config$|(^|/)sshd_config\.d/."), "configuración del servidor SSH"),
     (re.compile(r"(^|/)pam\.d/."), "cómo se comprueban las contraseñas (PAM)"),
