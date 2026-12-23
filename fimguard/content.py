@@ -29,11 +29,35 @@ TOO_BIG = "muy-grande"
 
 _SHELL_FUNCS = r"(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec)"
 _REQUEST = r"\$_(?:get|post|request|cookie|server|files)"
-# La webshell en dos pasos: $c = $_GET['c']; system($c);
-_FROM_REQUEST = re.compile(r"\$(\w{1,60})\s*=(?!=)([^;=]{0,80}\$_(?:get|post|request|cookie)\b[^;]{0,80})")
-_SHELL_CALL = re.compile(r"(?<![\w>:$])" + _SHELL_FUNCS + r"\s*\(([^;]{0,200})")  # ni $db->exec ni curl_exec
-_CLEANED = re.compile(r"escapeshell(?:arg|cmd)|intval|\(\s*int(?:eger)?\s*\)|in_array|ctype_")
-_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+# Todo lo que decide quien visita la web, aunque no venga de $_GET.
+_SOURCE = re.compile(
+    r"\$_(?:get|post|request|cookie|files)\b|\$_server\s*\[\s*['\"](?:http_|query_string|request_uri|path_info)|"
+    r"\$globals\s*\[\s*['\"]_(?:get|post|request|cookie)|\bfilter_input\s*\(\s*input_(?:get|post|cookie)|"
+    r"\b(?:getallheaders|apache_request_headers)\s*\(|php://input"
+)
+# Ni $db->exec, ni curl_exec, ni «function exec(». Sin assert: assert(isset($_POST['x'])) es código normal.
+_SHELL_CALL = re.compile(
+    r"(?<![\w>:$])(?<!function )(?:eval|system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec)\s*\("
+)
+_ASSIGN = re.compile(r"\$(\w{1,60})\s*=(?![=>])([^;]{0,200})")
+_FOREACH = re.compile(r"\bforeach\s*\(([^;{]{0,120}?)\sas\s+([^;){]{1,120})\)")
+_VARIABLE = re.compile(r"\$(\w{1,60})")
+_VARIABLE_CALL = re.compile(r"(?<![>:$\w])(?<!new )\$(\w{1,60})\s*\(")
+_SHELL_NAME = re.compile(r"\s*['\"]\\?" + _SHELL_FUNCS + r"['\"]\s*$")
+_CALLBACK = re.compile(r"\b(?:call_user_func(?:_array)?|array_map|array_filter|array_walk|usort|uasort|uksort)\s*\(")
+_QUOTED_SHELL_NAME = re.compile(r"['\"]\\?" + _SHELL_FUNCS + r"['\"]")
+_WRITE_CALL = re.compile(r"(?<![\w>:$])file_put_contents\s*\(")
+# extract($_GET) y parse_str(…) sin segundo argumento crean una variable por cada dato de la petición.
+_SPILL = re.compile(r"\bextract\s*\(\s*\$_|\bparse_str\s*\(\s*\$_\w{3,8}(?:\s*\[[^\]]{0,40}\])?\s*\)")
+# Lo que deja un dato inofensivo: se quita y se mira si queda otro. Con una lista de permitidos, se da por bueno.
+_CLEANED = re.compile(
+    r"(?:escapeshell(?:arg|cmd)|intval|count|strlen|isset|empty)\s*\((?:[^()]|\([^()]{0,100}\)){0,200}\)|"
+    r"\(\s*int(?:eger)?\s*\)\s*\$\w+(?:\s*\[[^\]]{0,60}\])?"
+)
+_CHECKED = re.compile(r"\bin_array\b|\bctype_|\bfilter_validate|\bfilter_sanitize_number")
+_LINE_COMMENT = re.compile(r"(?://|#)[^\n]*?(?=\?>|\n|$)")
+_DELIMITER = re.compile(r"[()'\";]")
+_MAX_ARGUMENTS = 400
 
 # marca → (expresión regular sobre el texto en minúsculas, explicación)
 MARKERS: dict[str, tuple[re.Pattern, str]] = {
@@ -45,11 +69,12 @@ MARKERS: dict[str, tuple[re.Pattern, str]] = {
         "ejecuta código escondido (eval de base64, gzinflate o str_rot13)",
     ),
     "ejecuta-peticion": (
-        re.compile(_SHELL_FUNCS + r"\s*\(\s*@?\s*(?:stripslashes\s*\(\s*)?" + _REQUEST),
+        re.compile(r"(?<![\w>:$])" + _SHELL_FUNCS + r"\s*\(\s*@?\s*(?:stripslashes\s*\(\s*)?" + _REQUEST),
         "ejecuta lo que llega en la petición (system($_GET[…]) o parecido)",
     ),
     "funcion-variable": (
-        re.compile(_REQUEST + r"\s*\[[^\]]{0,40}\]\s*\("),
+        # y ("sys"."tem")($_GET[0]): una función escrita entre comillas
+        re.compile(_REQUEST + r"\s*\[[^\]]{0,40}\]\s*\(|['\"]\s*\)?\s*\(\s*" + _REQUEST),
         "llama a la función que elija el visitante ($_REQUEST['f'](…))",
     ),
     "comillas-invertidas": (
@@ -64,18 +89,24 @@ MARKERS: dict[str, tuple[re.Pattern, str]] = {
             + _REQUEST
             + r"|(?:array_filter|array_walk|usort|uasort|uksort)\s*\([^,()]{1,60},\s*"
             + _REQUEST
-            + r"|create_function\s*\([^)]{0,60}"
+            + r"|(?:create_function\s*\([^)]{0,60}|\breflectionfunction\s*\(\s*)"
             + _REQUEST
         ),
         "llama a la función que elija el visitante (call_user_func, array_map, create_function)",
     ),
     "incluye-peticion": (
-        re.compile(r"(?:include|require)(?:_once)?\s*\(?\s*" + _REQUEST),
+        re.compile(
+            r"(?:include|require)(?:_once)?\s*\(?\s*(?:" + _REQUEST + r"|['\"](?:data:|php://(?:input|filter)))"
+        ),
         "carga como código el archivo que diga el visitante (include($_GET[…]))",
     ),
     "ejecuta-cuerpo": (
         re.compile(r"(?:eval|assert)\s*\(\s*@?\s*file_get_contents\s*\(\s*['\"]php://input"),
         "ejecuta como código lo que se le mande (eval de php://input)",
+    ),
+    "escribe-peticion": (
+        re.compile(r"(?!)"),  # se busca en _flow_markers
+        "deja escribir cualquier archivo con lo que mande el visitante (file_put_contents($_GET[…], $_POST[…]))",
     ),
     "asp-eval": (
         re.compile(r"(?:eval|execute)\s*\(?\s*request\s*[(.]"),
@@ -101,28 +132,129 @@ MARKERS: dict[str, tuple[re.Pattern, str]] = {
     "config-ejecuta": (
         # que imágenes o texto se ejecuten como PHP, o un PHP que se carga antes de cada página
         re.compile(
-            r"(?:addtype|addhandler)\s+\S*php\S*\s+[^\n]*\.(?:jpe?g|png|gif|ico|txt|svg|webp|bmp|css|js)\b|"
-            r"sethandler\s+\S*php|auto_(?:prepend|append)_file(?:[ \t]*=[ \t]*|[ \t]+)[\"']?[^\s\"';=]|"
+            r"sethandler\s+\S{0,200}php|auto_(?:prepend|append)_file(?:[ \t]*=[ \t]*|[ \t]+)[\"']?[^\s\"';=]|"
             # CGI donde no lo había, o volver a encender PHP en una carpeta donde estaba apagado
-            r"addhandler\s+cgi-script|options\s[^\n]*\+execcgi|php_(?:admin_)?flag\s+engine\s+(?:on|1)\b"
+            r"addhandler\s+cgi-script|php_(?:admin_)?flag\s+engine\s+(?:on|1)\b"
         ),
         "hace que imágenes o texto se ejecuten como PHP, o carga un PHP antes de cada página",
     ),
 }
 WEBSHELL = {"eval-ofuscado", "ejecuta-peticion", "funcion-variable", "preg-e", "java-exec", "dotnet-exec",
             "blob-ofuscado", "comillas-invertidas", "llamada-indirecta", "incluye-peticion", "ejecuta-cuerpo",
-            "asp-eval"}  # fmt: skip
+            "asp-eval", "escribe-peticion"}  # fmt: skip
+# Dos partes de la misma línea, por separado: con «[^\n]*» en medio, una línea larguísima no acababa.
+_CONFIG_PAIRS = (
+    (
+        re.compile(r"(?:addtype|addhandler)\s+\S{0,200}php\S{0,200}\s"),
+        re.compile(r"\.(?:jpe?g|png|gif|ico|txt|svg|webp|bmp|css|js)\b"),
+    ),
+    (re.compile(r"\boptions\s"), re.compile(r"\+execcgi")),
+)
 
 
-def _runs_request_variable(text: str) -> bool:
-    """¿Pasa a una función que ejecuta una variable que viene de la petición, sin limpiarla antes?"""
-    tainted = {m[1] for m in _FROM_REQUEST.finditer(text) if not _CLEANED.search(m[2])}
-    if not tainted:
+def _without_comments(text: str) -> str:
+    """Sin /* … */. A mano y no con una expresión: un archivo lleno de «/*» sin cerrar no la dejaba acabar nunca."""
+    parts, at = [], 0
+    while (start := text.find("/*", at)) >= 0 and (end := text.find("*/", start + 2)) >= 0:
+        parts.append(text[at:start])
+        at = end + 2
+    return "".join([*parts, text[at:]])
+
+
+def _arguments(text: str, start: int) -> str:
+    """Lo que hay entre el paréntesis que se abre justo antes de `start` y el suyo de cierre."""
+    depth, at, limit = 1, start, start + _MAX_ARGUMENTS
+    while found := _DELIMITER.search(text, at, limit):
+        char, at = found[0], found.end()
+        if char in "'\"":
+            closing = text.find(char, at, limit)
+            at = closing + 1 if closing >= 0 else at
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        if not depth or char == ";":
+            return text[start : at - 1]
+    return text[start:limit]
+
+
+def _calls(text: str, function: re.Pattern):
+    return (_arguments(text, m.end()) for m in function.finditer(text))
+
+
+def _from_request(code: str) -> bool:
+    """¿Lleva algo que decide quien visita la web, sin limpiar?"""
+    if not _SOURCE.search(code):  # casi siempre es que no, y así no se mira dos veces
         return False
-    return any(
-        not _CLEANED.search(call[1]) and tainted & set(re.findall(r"\$(\w+)", call[1]))
-        for call in _SHELL_CALL.finditer(text)
+    return not _CHECKED.search(code) and bool(_SOURCE.search(_CLEANED.sub("", code)))
+
+
+def _uses(code: str, names: set[str]) -> bool:
+    return (
+        not names.isdisjoint(_VARIABLE.findall(code))
+        and not _CHECKED.search(code)
+        and (not names.isdisjoint(_VARIABLE.findall(_CLEANED.sub("", code))))
     )
+
+
+def _tainted(text: str) -> tuple[set[str], set[str]]:
+    """Las variables con algo de la petición y las que llevan el nombre de una función que ejecuta."""
+    tainted, functions, copies = set(), set(), []
+    for name, value in _FOREACH.findall(text):
+        if _from_request(name):
+            tainted.update(_VARIABLE.findall(value))
+    for name, value in _ASSIGN.findall(text):
+        if _from_request(value):
+            tainted.add(name)
+        elif _SHELL_NAME.match(value):
+            functions.add(name)
+        elif copy := re.fullmatch(r"\s*&?\s*\$(\w{1,60})\s*", value):
+            copies.append((name, copy[1]))  # $b = $a
+    for _ in range(3):  # $b = $a; $c = $b; … escritas en cualquier orden
+        tainted.update([name for name, origin in copies if origin in tainted])
+    return tainted, functions
+
+
+def _flow_markers(text: str) -> set[str]:
+    """Lo que no se ve con una expresión suelta: de dónde sale lo que se ejecuta."""
+    if not _SOURCE.search(text):
+        return set()
+    found = set()
+    shell_calls = list(_calls(text, _SHELL_CALL))
+    if any(map(_from_request, shell_calls)):
+        found.add("ejecuta-peticion")
+    if any(_QUOTED_SHELL_NAME.search(call) and _SOURCE.search(call) for call in _calls(text, _CALLBACK)):
+        found.add("llamada-indirecta")
+    for call in _calls(text, _WRITE_CALL):
+        path, _, contents = call.partition(",")
+        if re.match(r"\s*" + _REQUEST, path) and _SOURCE.search(contents):
+            found.add("escribe-peticion")
+            break
+    tainted, functions = _tainted(text)
+    # «@param string $db (optional)» es documentación, no una llamada
+    called = {
+        m[1]
+        for m in _VARIABLE_CALL.finditer(text)
+        if "@param" not in text[max(0, m.start() - 120) : m.start()].rpartition("\n")[2]
+    }
+    if called & (tainted | functions):
+        found.add("funcion-variable")
+    if tainted and any(_uses(call, tainted) for call in shell_calls):
+        found.add("ejecuta-variable")
+    elif _SPILL.search(text) and any("$" in _CLEANED.sub("", call) for call in shell_calls):
+        found.add("ejecuta-variable")
+    return found
+
+
+def _runs_as_code(config: str) -> bool:
+    r"""Línea a línea, y uniendo las que acaban en «\», que para Apache son una sola."""
+    for line in re.sub(r"\\\r?\n", " ", config).splitlines():
+        if MARKERS["config-ejecuta"][0].search(line):
+            return True
+        for first, then in _CONFIG_PAIRS:
+            if (m := first.search(line)) and then.search(line, m.end() - 1):
+                return True
+    return False
 
 
 def should_inspect(name: str) -> bool:
@@ -135,15 +267,16 @@ def markers(data: bytes, name: str = "") -> tuple[str, ...]:
     text = data.decode("latin-1").lower()
     config = PurePosixPath(name).name.lower() in SERVER_CONFIG
     if config:
-        return ("config-ejecuta",) if MARKERS["config-ejecuta"][0].search(text) else ()
+        return ("config-ejecuta",) if _runs_as_code(text) else ()
     # system/**/($_GET[0]) es una llamada normal para PHP. Se mira también el texto sin quitar nada,
     # porque un "/*" dentro de unas comillas no es un comentario y serviría para esconder lo de detrás.
     versions = [text]
     if "/*" in text:
-        versions.append(_COMMENT.sub("", text))
+        versions.append(_without_comments(text))
+    versions.append(_LINE_COMMENT.sub("", versions[-1]))
+    versions = list(dict.fromkeys(versions))  # sin comentarios son iguales
     found = {m for m in WEBSHELL for v in versions if MARKERS[m][0].search(v)}
-    if any(_runs_request_variable(v) for v in versions):
-        found.add("ejecuta-variable")
+    found.update(*map(_flow_markers, versions))
     return tuple(sorted(found))
 
 

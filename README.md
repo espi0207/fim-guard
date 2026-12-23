@@ -109,7 +109,7 @@ Con eso se puede lanzar desde cron y avisar solo si algo no va bien:
 | Un archivo que pasa a ser ejecutable | Un script que antes no se podía ejecutar y ahora sí |
 | Enlace simbólico que apunta fuera del directorio | Un enlace a `/etc/passwd` dentro de la web puede acabar sirviéndolo |
 | Nombre con caracteres de control o invisibles | Se usan para esconder archivos (ver abajo) |
-| Código de webshell dentro de un script (`eval(base64_decode(…))`, `system($_GET[…])`, `$_REQUEST['f'](…)`, `` `$_GET[0]` `` entre comillas invertidas, `call_user_func($_REQUEST['f'])`, `include($_GET[…])`, `eval` de `php://input`, `eval request` en ASP, `preg_replace` con `/e`, `Runtime.exec` en JSP, `Process.Start` en ASPX), también en dos pasos (`$c = $_GET['c']; system($c);`) o con comentarios en medio (`system/**/(…)`), aunque el archivo ya existiera | Lo más habitual no es subir un archivo nuevo, sino meter unas líneas en un PHP que ya estaba. El hash cambia igual que con una actualización, así que se mira qué hay dentro y se avisa de lo que no estaba en la línea base |
+| Código de webshell dentro de un script (`eval(base64_decode(…))`, `system($_GET[…])`, `$_REQUEST['f'](…)`, `` `$_GET[0]` `` entre comillas invertidas, `call_user_func($_REQUEST['f'])`, `include($_GET[…])`, `eval` de `php://input`, `eval request` en ASP, `preg_replace` con `/e`, `Runtime.exec` en JSP, `Process.Start` en ASPX), también mezclado con más texto (`system('id; '.$_GET['c'])`), en varios pasos (`$c = $_GET['c']; system($c);`, `extract($_GET)`), con la función en una variable (`$f = 'system'; $f($_GET[0])`), llegando por una cabecera o con comentarios en medio (`system/**/(…)`), aunque el archivo ya existiera | Lo más habitual no es subir un archivo nuevo, sino meter unas líneas en un PHP que ya estaba. El hash cambia igual que con una actualización, así que se mira qué hay dentro y se avisa de lo que no estaba en la línea base |
 | Un `.htaccess`, `.user.ini` o `php.ini` que hace ejecutar imágenes o texto como PHP, que carga un PHP antes de cada página (`auto_prepend_file`), que activa CGI (`AddHandler cgi-script`, `Options +ExecCGI`) o que vuelve a encender PHP donde estaba apagado (`php_flag engine on`) | Así se convierte una «foto» subida en una webshell, o se mete código en todas las páginas sin tocarlas |
 | Un script web de más de 2 MB | Rellenarlo de espacios es un truco para que el vigilante no lo mire. Se revisan el principio y el final, y se avisa del tamaño |
 | Cambios en archivos sensibles del sistema (si vigilas `/etc` o una carpeta personal): cuentas, `sudoers`, `authorized_keys`, `cron`, servicios de systemd, `ld.so.preload`, `.bashrc` y `profile.d`, `sshd_config`, PAM, reglas de udev, módulos del núcleo, `ld.so.conf`, `apt.conf.d`, `update-motd.d`, autoarranque del escritorio, `~/.ssh/rc` y hooks de git | Son los sitios por donde un atacante se queda en la máquina o se esconde |
@@ -122,9 +122,11 @@ saliendo como modificado.
 
 Las marcas de código sospechoso se guardan en la línea base solo para los scripts que el
 servidor puede ejecutar y los `.htaccess`. Las líneas base de antes se siguen leyendo
-igual. Las probé con los 5.712 scripts de `/usr/share`, `/usr/lib` y XAMPP: saltan en
-tres, dos librerías PEAR antiguas que usan de verdad `preg_replace` con `/e` (ya no
-funciona desde PHP 7) y un comentario.
+igual. Las probé con los 9.433 scripts que hay en mi ordenador (XAMPP, phpMyAdmin, Perl...):
+saltan en tres, dos librerías PEAR antiguas que usan de verdad `preg_replace` con `/e` (ya
+no funciona desde PHP 7) y un comentario. No son infalibles: una webshell escrita sin letras
+(`$_="{"^"<"`...) o que arme el nombre `_GET` a trozos no lleva marca. Lo que no falla es el
+hash: el archivo nuevo o cambiado sale igual.
 
 ## Algunas decisiones
 
