@@ -5,4 +5,4 @@ from .diff import Change, compare
 from .scanner import FileRecord, scan
 
 __all__ = ["BaselineError", "BaselineTampered", "Change", "FileRecord", "compare", "scan"]
-__version__ = "1.1.0"
+__version__ = "1.2.0"
