@@ -10,6 +10,7 @@ import stat
 import sys
 from pathlib import Path
 
+from . import __version__
 from . import baseline as bl
 from .ansi import clean, paint
 from .diff import Change, compare, under_unreadable_dir
@@ -31,6 +32,7 @@ WIDTH = 16
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fimguard", description="Monitor de integridad de archivos con línea base firmada")
+    p.add_argument("--version", action="version", version=f"fimguard {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     keygen = sub.add_parser("keygen", help="genera una clave aleatoria de 256 bits")
