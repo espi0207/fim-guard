@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+import fimguard
 from fimguard import baseline as bl
 from fimguard import scan
 from fimguard.__main__ import EXIT_CHANGES, EXIT_ERROR, EXIT_OK, EXIT_TAMPERED, main
@@ -352,3 +353,11 @@ def test_update_keeps_the_old_record_of_an_unreadable_directory(site, capsys):
         assert oct(records["css"].mode & 0o777) == oct(0o700)
     finally:
         (root / "css").chmod(0o755)
+
+
+def test_version(capsys):
+    """Es lo primero que se pide al avisar de un fallo."""
+    with pytest.raises(SystemExit) as salida:
+        main(["--version"])
+    assert salida.value.code == 0
+    assert capsys.readouterr().out.strip() == f"fimguard {fimguard.__version__}"
